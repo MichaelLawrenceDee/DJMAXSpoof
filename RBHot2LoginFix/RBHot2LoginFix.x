@@ -436,3 +436,130 @@ static NSString *wafSanitizeForFilename(NSString *s) {
  }
 
 %end
+
+#pragma mark - v4: safely inspect the session/login callback blocks
+ //
+ // After forcing isNeedRecommendLogin/isNeedRewardLogin to NO, the Applilink
+ // popup disappeared but the "Please Touch to Start" screen now hangs with no
+ // response to touch. Likely cause: the screen's "enable touch" trigger is
+ // gated behind one of these async session/login completion blocks actually
+ // firing, and since Konami's backend is dead, the real network call behind
+ // it hangs forever instead of ever calling the block.
+ //
+ // We don't yet know what arguments each block itself expects (BOOL success?
+ // NSError*? nothing?), and calling a block with the wrong argument count/
+ // types is undefined behavior that could crash the app. So instead of
+ // guessing, we read each block's own recorded Objective-C type signature at
+ // runtime - the Block ABI has been stable since blocks were introduced, and
+ // this is the same technique libraries like Aspects use to safely intercept
+ // arbitrary blocks. This hook is still 100% passthrough (always calls %orig
+ // and never invokes the block itself) - it only logs what we'd need to know
+ // to safely act in a follow-up pass.
+
+struct WafBlockDescriptor {
+ unsigned long reserved;
+ unsigned long size;
+ // Further optional fields (copy/dispose helpers, then signature, then
+ // extended layout) follow in this fixed order depending on the flags
+ // below - we only need to walk past the optional ones to reach
+ // "signature" when BLOCK_HAS_SIGNATURE is set.
+ };
+
+struct WafBlockLiteral {
+ void *isa;
+ int flags;
+ int reserved;
+ void *invoke;
+ struct WafBlockDescriptor *descriptor;
+ };
+
+#define WAF_BLOCK_HAS_COPY_DISPOSE (1 << 25)
+ #define WAF_BLOCK_HAS_SIGNATURE (1 << 30)
+ // Returns the block's own recorded Objective-C-style type encoding string
+ // (e.g. "v16@?0B8" for a block returning void and taking one BOOL), or NULL
+ // if the block has no recorded signature. Read-only - never invokes anything.
+ static const char *wafBlockSignature(id blockObj) {
+ if (!blockObj) return NULL;
+ struct WafBlockLiteral *block = (__bridge struct WafBlockLiteral *)blockObj;
+ if (!(block->flags & WAF_BLOCK_HAS_SIGNATURE)) return NULL;
+
+ uint8_t *desc = (uint8_t *)block->descriptor;
+ uintptr_t offset = sizeof(unsigned long) * 2; // past reserved + size
+ if (block->flags & WAF_BLOCK_HAS_COPY_DISPOSE) {
+ offset += sizeof(void *) * 2; // past copy + dispose function pointers
+ }
+ const char **sigPtr = (const char **)(desc + offset);
+ return *sigPtr;
+ }
+ static void wafLogBlockInfo(NSString *context, id blockObj) {
+ if (!blockObj) {
+ NSLog(@"[RBHot2LoginFix] %@ - block is nil", context);
+ return;
+ }
+ const char *sig = wafBlockSignature(blockObj);
+ NSLog(@"[RBHot2LoginFix] %@ - block signature=%s", context, sig ?: "(no recorded signature)");
+ }
+
+@interface RecommendCore : NSObject
+ - (void)startSessionWithCallback:(id)callback;
+ @end
+
+@interface RecommendWebAPI : NSObject
+ + (void)checkLoginWithCallback:(id)callback;
+ + (void)startLoginWithCallback:(id)callback;
+ @end
+
+@interface RewardWebAPI : NSObject
+ + (void)checkLoginWithBlock:(id)block;
+ + (void)startLoginWithUserId:(id)userId withPriority:(int)priority callback:(id)callback;
+ @end
+
+@interface RewardCore : NSObject
+ - (void)startSessionWithBlock:(id)block;
+ @end
+
+@interface ApplilinkCore : NSObject
+ + (void)appAuthSessionRegenerateWithBlock:(id)block;
+ @end
+ %hook RecommendCore
+ - (void)startSessionWithCallback:(id)callback {
+ wafLogBlockInfo(@"RecommendCore -startSessionWithCallback:", callback);
+ %orig;
+ }
+ %end
+
+%hook RecommendWebAPI
+ + (void)checkLoginWithCallback:(id)callback {
+ wafLogBlockInfo(@"RecommendWebAPI +checkLoginWithCallback:", callback);
+ %orig;
+ }
+ + (void)startLoginWithCallback:(id)callback {
+ wafLogBlockInfo(@"RecommendWebAPI +startLoginWithCallback:", callback);
+ %orig;
+ }
+ %end
+
+%hook RewardWebAPI
+ + (void)checkLoginWithBlock:(id)block {
+ wafLogBlockInfo(@"RewardWebAPI +checkLoginWithBlock:", block);
+ %orig;
+ }
+ + (void)startLoginWithUserId:(id)userId withPriority:(int)priority callback:(id)callback {
+ wafLogBlockInfo(@"RewardWebAPI +startLoginWithUserId:withPriority:callback:", callback);
+ %orig;
+ }
+ %end
+
+%hook RewardCore
+ - (void)startSessionWithBlock:(id)block {
+ wafLogBlockInfo(@"RewardCore -startSessionWithBlock:", block);
+ %orig;
+ }
+ %end
+ %hook ApplilinkCore
+ + (void)appAuthSessionRegenerateWithBlock:(id)block {
+ wafLogBlockInfo(@"ApplilinkCore +appAuthSessionRegenerateWithBlock:", block);
+ %orig;
+ }
+ 
+ %end
