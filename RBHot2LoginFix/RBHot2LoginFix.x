@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
- #import <objc/runtime.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 
 // REFLEC BEAT plus (jp.konmai.rbhot2) shares the same Konami "jubeat_plus"
  // engine/Applilink networking stack as jubeat SP. Its binary's own class
@@ -601,3 +602,28 @@ struct WafBlockLiteral {
  }
  
  %end
+
+#pragma mark - v6: confirm whether touches are reaching the app at all
+ //
+ // appAuthSessionRegenerate completing (either for real or via our forced
+ // fallback) did NOT unblock "Please Touch to Start" and the catalog still
+ // never loads - so that method was never the actual gate for this screen.
+ // Before chasing another specific method blindly, let's confirm the most
+ // basic thing: does tapping the screen generate ANY touch event the app
+ // receives at all? If nothing logs here when tapping, the problem is at the
+ // touch-delivery/view layer (e.g. an invisible blocking overlay, or the
+ // gesture recognizer never being attached) rather than anywhere in the
+ // login/session code we've been hooking - a different class of bug.
+ %hook UIApplication
+
+- (void)sendEvent:(UIEvent *)event {
+ if (event.type == UIEventTypeTouches) {
+ for (UITouch *touch in [event allTouches]) {
+ NSLog(@"[RBHot2LoginFix] Touch event: phase=%ld view=%@ window=%@",
+ (long)touch.phase, touch.view, touch.window);
+ }
+ }
+ %orig;
+ }
+
+%end
