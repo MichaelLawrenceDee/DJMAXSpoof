@@ -7,6 +7,7 @@
 // Forward declaration - defined further down near the other Keychain
  // monitoring helpers, but called from %ctor near the top of the file.
  static void wafInstallKeychainHooks(void);
+static void wafMaybeResetApplilinkState(void);
 
 // REFLEC BEAT plus (jp.konmai.rbhot2) shares the same Konami "jubeat_plus"
  // engine/Applilink networking stack as jubeat SP. Its binary's own class
@@ -90,6 +91,8 @@ if (classMethod) {
 
 %ctor {
  NSLog(@"[RBHot2LoginFix] === RBHot2LoginFix Tweak Loaded (diagnostic scan only, no behavior change) ===");
+
+  wafMaybeResetApplilinkState();
 
  wafScanForLoginMethods(@"ctor/immediate");
 
@@ -219,6 +222,50 @@ static NSString *wafSanitizeForFilename(NSString *s) {
  [fm createDirectoryAtPath:dumpDir withIntermediateDirectories:YES attributes:nil error:nil];
  }
  return dumpDir;
+ }
+
+ // Targeted reset: if Documents/RBHot2LoginFixDumps/RESET_APPLILINK exists at
+ // launch, delete just the Applilink-related Keychain items and NSUserDefaults
+ // keys (NOT scores/songs/progress - everything else is left untouched), then
+ // remove the flag file so this only runs once per request. This simulates
+ // what a fresh install looks like to the Applilink/login subsystem
+ // specifically, without wiping anything else, since repeated testing may
+ // have left this subsystem thinking it already handled login on this device.
+ static void wafMaybeResetApplilinkState(void) {
+ NSString *flagPath = [wafDumpDirectory() stringByAppendingPathComponent:@"RESET_APPLILINK"];
+ NSFileManager *fm = [NSFileManager defaultManager];
+ if (![fm fileExistsAtPath:flagPath]) {
+ return;
+ }
+ NSLog(@"[RBHot2LoginFix] RESET_APPLILINK flag found - clearing Applilink Keychain/prefs state");
+ NSArray<NSString *> *keychainServicePrefixes = @[@"Applilink", @"ApplilinkAdUdid", @"ApplilinkUdid", @"ApplilinkRecommend", @"ApplilinkReward"];
+ for (NSString *prefix in keychainServicePrefixes) {
+ for (NSInteger suffix = -1; suffix < 5; suffix++) {
+ NSString *service = (suffix < 0) ? prefix : [NSString stringWithFormat:@"%@-%ld", prefix, (long)suffix];
+ NSDictionary *query = @{
+ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+ (__bridge id)kSecAttrService: service,
+ };
+ OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+ if (status == errSecSuccess) {
+ NSLog(@"[RBHot2LoginFix] Deleted Keychain item service=%@", service);
+ }
+ }
+ }
+ NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+ NSArray<NSString *> *keysToRemove = @[@"ApplilinkNetwork.appliId", @"ApplilinkNetwork.env",
+ @"ApplilinkRecommend.reLoginFlg", @"ApplilinkReward.reLoginFlg",
+ @"applilink.udid", @"ApplilinkUdid"];
+ for (NSString *key in keysToRemove) {
+ if ([defaults objectForKey:key]) {
+ NSLog(@"[RBHot2LoginFix] Removing NSUserDefaults key=%@", key);
+ [defaults removeObjectForKey:key];
+ }
+ }
+ [defaults synchronize];
+
+ [fm removeItemAtPath:flagPath error:nil];
+ NSLog(@"[RBHot2LoginFix] Applilink state reset complete - flag file removed");
  }
 
 // Writes large decrypted payloads to Documents/RBHot2LoginFixDumps so they
