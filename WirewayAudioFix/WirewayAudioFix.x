@@ -22,7 +22,7 @@ static ALCboolean(*original_alcDestroyContext)(ALCcontext *context) = NULL;
 void audio_init_routine(void) {
   NSLog(@ "[WirewayFix] Initializing OpenAL audio system...");
   // Configure audio session for iOS 10
-  AVAudioSession *audioSession = [AVAudioSessionsharedInstance];
+  AVAudioSession *audioSession = [AVAudioSession sharedInstance];
   NSError *error = nil;
   @try {
     [
@@ -155,7 +155,7 @@ static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *
   if(!outData || !ioDataSize)return 0;
   if(inID == kAudioSessionProperty_CurrentHardwareSampleRate) {
     if(
-      *ioDataSize > = sizeof(Float64)
+      *ioDataSize >= sizeof(Float64)
     )
     {
       *(Float64 *)outData = 44100.0;
@@ -165,7 +165,7 @@ static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *
   }
   else if(inID == kAudioSessionProperty_CurrentHardwareInputNumberChannels) {
     if(
-      *ioDataSize > = sizeof(UInt32)
+      *ioDataSize >= sizeof(UInt32)
     )
     {
       *(UInt32 *)outData = 2;
@@ -174,7 +174,7 @@ static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *
   }
   else if(inID == kAudioSessionProperty_CurrentHardwareOutputNumberChannels) {
     if(
-      *ioDataSize > = sizeof(UInt32)
+      *ioDataSize >= sizeof(UInt32)
     )
     {
       *(UInt32 *)outData = 2;
