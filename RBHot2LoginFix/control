@@ -1,0 +1,9 @@
+Package: com.yourname.rbhot2loginfix
+Name: RBHot2LoginFix
+Depends: mobilesubstrate
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: Diagnostic pass for REFLEC BEAT plus (jp.konmai.rbhot2) - scans loaded classes for login/session related methods and logs their real signatures, to prepare a safe login-bypass hook.
+Maintainer: YourName
+Author: YourName
+Section: Tweaks
