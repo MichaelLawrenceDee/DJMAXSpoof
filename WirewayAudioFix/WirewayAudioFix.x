@@ -5,6 +5,23 @@
 #import <OpenAL/al.h>
 #import <OpenAL/alc.h>
 #import <pthread.h>
+#import <dlfcn.h>
+
+// The legacy AudioSession C API (AudioSessionSetActive/Initialize/GetProperty)
+// is marked unavailable/deprecated in modern iOS SDKs (incl. the 13.7 SDK used
+// by Theos), so referencing the Apple-declared symbols directly causes a
+// compile-time availability error. Old games like Wireway still call these at
+// runtime though, so we define our own equivalent types/constants and resolve
+// the real function addresses with dlsym() instead of linking against them
+// directly - dlsym takes a plain string, so no availability check applies.
+typedef UInt32 WAF_AudioSessionPropertyID;
+typedef void (*WAF_AudioSessionInterruptionListener)(void *inClientData, UInt32 inInterruptionState);
+
+#define WAF_kAudioSessionProperty_CurrentHardwareSampleRate 'chsr'
+#define WAF_kAudioSessionProperty_CurrentHardwareInputNumberChannels 'chic'
+#define WAF_kAudioSessionProperty_CurrentHardwareOutputNumberChannels 'choc'
+
+typedef UInt32
 
 static pthread_once_t audio_init_once = PTHREAD_ONCE_INIT;
 static ALCdevice *global_device = NULL;
@@ -135,25 +152,20 @@ static OSStatus my_AudioSessionSetActive(Boolean active) {
   return 0;
 }
 
-static OSStatus my_AudioSessionInitialize(
-  CFRunLoopRef inRunLoop,
-  CFStringRef inRunLoopMode,
-  AudioSessionInterruptionListener inInterruptionListener,
-  void *inClientData
-)
+static OSStatus my_AudioSessionInitialize(CFRunLoopRef inRunLoop, CFStringRef inRunLoopMode, WAF_AudioSessionInterruptionListener inInterruptionListener, void *inClientData)
 {
   NSLog(@ "[WirewayFix] AudioSessionInitialize called (deprecated API)");
   pthread_once(&audio_init_once, audio_init_routine);
   return 0;
 }
 
-static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *ioDataSize, void *outData) {
+static OSStatus my_AudioSessionGetProperty(WAF_AudioSessionPropertyID inID, UInt32 *ioDataSize, void *outData) {
   NSLog(
     @ "[WirewayFix] AudioSessionGetProperty called for ID: 0x%X",
     (unsigned int)inID
   );
   if(!outData || !ioDataSize)return 0;
-  if(inID == kAudioSessionProperty_CurrentHardwareSampleRate) {
+  if (inID == WAF_kAudioSessionProperty_CurrentHardwareSampleRate) {
     if(
       *ioDataSize >= sizeof(Float64)
     )
@@ -163,7 +175,7 @@ static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *
       NSLog(@ "[WirewayFix] -> Returning HardwareSampleRate: 44100.0");
     }
   }
-  else if(inID == kAudioSessionProperty_CurrentHardwareInputNumberChannels) {
+  else if (inID == WAF_kAudioSessionProperty_CurrentHardwareInputNumberChannels) {
     if(
       *ioDataSize >= sizeof(UInt32)
     )
@@ -172,7 +184,7 @@ static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *
       *ioDataSize = sizeof(UInt32);
     }
   }
-  else if(inID == kAudioSessionProperty_CurrentHardwareOutputNumberChannels) {
+  else if (inID == WAF_kAudioSessionProperty_CurrentHardwareOutputNumberChannels) {
     if(
       *ioDataSize >= sizeof(UInt32)
     )
@@ -222,20 +234,29 @@ static OSStatus my_AudioSessionGetProperty(AudioSessionPropertyID inID, UInt32 *
     (void **)&original_alcDestroyContext
   );
   // Hook deprecated AudioSession API (for compatibility)
-  MSHookFunction(
-    (void *)AudioSessionSetActive,
-    (void *)my_AudioSessionSetActive,
-    NULL
-  );
-  MSHookFunction(
-    (void *)AudioSessionInitialize,
-    (void *)my_AudioSessionInitialize,
-    NULL
-  );
-  MSHookFunction(
-    (void *)AudioSessionGetProperty,
-    (void *)my_AudioSessionGetProperty,
-    NULL
-  );
+  // These symbols are unavailable/deprecated in the SDK used to compile this
+  // tweak, so we resolve their real addresses by name at runtime via dlsym
+  // instead of referencing the Apple-declared externs directly.
+  void *audioSessionSetActive_addr = dlsym(RTLD_DEFAULT, "AudioSessionSetActive");
+  void *audioSessionInitialize_addr = dlsym(RTLD_DEFAULT, "AudioSessionInitialize");
+  void *audioSessionGetProperty_addr = dlsym(RTLD_DEFAULT, "AudioSessionGetProperty");
+  if (audioSessionSetActive_addr) {
+    MSHookFunction(audioSessionSetActive_addr, (void *)my_AudioSessionSetActive, NULL);
+  } else {
+    NSLog(@"[WirewayFix] AudioSessionSetActive not found at runtime (OK if game doesn't use it)");
+  }
+
+  if (audioSessionInitialize_addr) {
+    MSHookFunction(audioSessionInitialize_addr, (void *)my_AudioSessionInitialize, NULL);
+  } else {
+    NSLog(@"[WirewayFix] AudioSessionInitialize not found at runtime (OK if game doesn't use it)");
+  }
+
+  if (audioSessionGetProperty_addr) {
+    MSHookFunction(audioSessionGetProperty_addr, (void *)my_AudioSessionGetProperty, NULL);
+  } else {
+    NSLog(@"[WirewayFix] AudioSessionGetProperty not found at runtime (OK if game doesn't use it)");
+  }
+  
   NSLog(@ "[WirewayFix] === Tweak Loaded Successfully ===");
 }
