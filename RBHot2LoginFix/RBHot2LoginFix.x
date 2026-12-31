@@ -559,7 +559,18 @@ struct WafBlockLiteral {
  %hook ApplilinkCore
  + (void)appAuthSessionRegenerateWithBlock:(id)block {
  wafLogBlockInfo(@"ApplilinkCore +appAuthSessionRegenerateWithBlock:", block);
- %orig;
+ 
+ // CONFIRMED signature from device log: v8@?0@"NSError"4, i.e.
+ // void (^)(NSError *error) - nil error means success. The real
+ // implementation tries to hit Konami's dead server and never calls this
+ // block back, which is what's freezing "Please Touch to Start". We skip
+ // %orig entirely and report success immediately instead.
+ NSLog(@"[RBHot2LoginFix] Bypassing real network call - invoking block now with nil error (success)");
+ void (^errorBlock)(NSError *) = block;
+ if (errorBlock) {
+ errorBlock(nil);
+ }
+ 
  }
  
  %end
