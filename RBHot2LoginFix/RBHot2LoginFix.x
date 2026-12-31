@@ -1,6 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <Security/Security.h>
+#import <substrate.h>
 #import <objc/runtime.h>
+
+// Forward declaration - defined further down near the other Keychain
+ // monitoring helpers, but called from %ctor near the top of the file.
+ static void wafInstallKeychainHooks(void);
 
 // REFLEC BEAT plus (jp.konmai.rbhot2) shares the same Konami "jubeat_plus"
  // engine/Applilink networking stack as jubeat SP. Its binary's own class
@@ -95,6 +101,8 @@ if (classMethod) {
 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
  wafScanForLoginMethods(@"+6s");
  });
+
+  wafInstallKeychainHooks();
  }
 
 #pragma mark - v2: Crypto / music-list logging
@@ -250,13 +258,15 @@ static NSString *wafSanitizeForFilename(NSString *s) {
 %hook ApplilinkConsts
 
 + (BOOL)isNeedRecommendLogin {
- NSLog(@"[RBHot2LoginFix] ApplilinkConsts +isNeedRecommendLogin - forcing NO");
- return NO;
+ BOOL result = %orig;
+ NSLog(@"[RBHot2LoginFix] ApplilinkConsts +isNeedRecommendLogin -> %d (passthrough, not forced)", result);
+ return result;
  }
 
 + (BOOL)isNeedRewardLogin {
- NSLog(@"[RBHot2LoginFix] ApplilinkConsts +isNeedRewardLogin - forcing NO");
- return NO;
+ BOOL result = %orig;
+ NSLog(@"[RBHot2LoginFix] ApplilinkConsts +isNeedRewardLogin -> %d (passthrough, not forced)", result);
+ return result;
  }
 
 %end
@@ -501,6 +511,29 @@ struct WafBlockLiteral {
  NSLog(@"[RBHot2LoginFix] %@ - block signature=%s", context, sig ?: "(no recorded signature)");
  }
 
+ // Wraps a callback block so that when it's eventually invoked (with whatever
+ // real argument the game/network passes), we log it before forwarding to the
+ // real block unchanged - this is how we see exactly what "success" data gets
+ // produced by the real login flow (e.g. after tapping OK on the popup), so
+ // we can capture and replicate it on fresh installs later. Only wraps blocks
+ // whose recorded signature matches the void(^)(NSError*) convention we
+ // already confirmed for appAuthSessionRegenerateWithBlock: - any other shape
+ // is left completely untouched rather than risking a bad assumption.
+ static id wafWrapErrorBlock(NSString *context, id originalBlock) {
+ if (!originalBlock) return originalBlock;
+ const char *sig = wafBlockSignature(originalBlock);
+ NSString *sigStr = sig ? [NSString stringWithUTF8String:sig] : @"";
+ if ([sigStr rangeOfString:@"NSError"].location == NSNotFound) {
+ return originalBlock;
+ }
+ void (^orig)(NSError *) = originalBlock;
+ void (^wrapped)(NSError *) = ^(NSError *error) {
+ NSLog(@"[RBHot2LoginFix] %@ callback FIRED with error=%@", context, error);
+ orig(error);
+ };
+ return wrapped;
+ }
+
 @interface RecommendCore : NSObject
  - (void)startSessionWithCallback:(id)callback;
  @end
@@ -525,36 +558,36 @@ struct WafBlockLiteral {
  %hook RecommendCore
  - (void)startSessionWithCallback:(id)callback {
  wafLogBlockInfo(@"RecommendCore -startSessionWithCallback:", callback);
- %orig;
+ %orig(wafWrapErrorBlock(@"RecommendCore -startSessionWithCallback:", callback));
  }
  %end
 
 %hook RecommendWebAPI
  + (void)checkLoginWithCallback:(id)callback {
  wafLogBlockInfo(@"RecommendWebAPI +checkLoginWithCallback:", callback);
- %orig;
+ %orig(wafWrapErrorBlock(@"RecommendWebAPI +checkLoginWithCallback:", callback));
  }
  + (void)startLoginWithCallback:(id)callback {
  wafLogBlockInfo(@"RecommendWebAPI +startLoginWithCallback:", callback);
- %orig;
+ %orig(wafWrapErrorBlock(@"RecommendWebAPI +startLoginWithCallback:", callback));
  }
  %end
 
 %hook RewardWebAPI
  + (void)checkLoginWithBlock:(id)block {
  wafLogBlockInfo(@"RewardWebAPI +checkLoginWithBlock:", block);
- %orig;
+ %orig(wafWrapErrorBlock(@"RewardWebAPI +checkLoginWithBlock:", block));
  }
  + (void)startLoginWithUserId:(id)userId withPriority:(int)priority callback:(id)callback {
  wafLogBlockInfo(@"RewardWebAPI +startLoginWithUserId:withPriority:callback:", callback);
- %orig;
+ %orig(userId, priority, wafWrapErrorBlock(@"RewardWebAPI +startLoginWithUserId:withPriority:callback:", callback));
  }
  %end
 
 %hook RewardCore
  - (void)startSessionWithBlock:(id)block {
  wafLogBlockInfo(@"RewardCore -startSessionWithBlock:", block);
- %orig;
+ %orig(wafWrapErrorBlock(@"RewardCore -startSessionWithBlock:", block));
  }
  %end
  %hook ApplilinkCore
@@ -627,3 +660,81 @@ struct WafBlockLiteral {
  }
 
 %end
+
+#pragma mark - v8: capture what the real login/popup flow actually produces
+ //
+ // Rather than keep guessing at async flows, the real plan: let the genuine
+ // Applilink popup run (v7 reverted the forced-NO hooks), tap "OK" like
+ // normal, and capture EVERYTHING that gets written/returned at that moment -
+ // NSUserDefaults keys, Keychain items, and the actual values passed into the
+ // callback blocks we're already wrapping above. That gives us a full picture
+ // of what "logged in" state looks like, which we can later replicate on a
+ // fresh install without ever needing the real (dead) server again.
+ static BOOL wafIsInterestingKey(NSString *key) {
+ if (!key) return NO;
+ NSArray<NSString *> *keywords = @[@"login", @"session", @"udid", @"applilink",
+ @"recommend", @"reward", @"relogin", @"auth"];
+ NSString *lower = key.lowercaseString;
+ for (NSString *kw in keywords) {
+ if ([lower rangeOfString:kw].location != NSNotFound) return YES;
+ }
+ return NO;
+ }
+
+%hook NSUserDefaults
+
+- (void)setObject:(id)value forKey:(NSString *)key {
+ if (wafIsInterestingKey(key)) {
+ NSLog(@"[RBHot2LoginFix] NSUserDefaults setObject:forKey: key=%@ value=%@", key, value);
+ }
+ %orig;
+ }
+
+- (void)setBool:(BOOL)value forKey:(NSString *)key {
+ if (wafIsInterestingKey(key)) {
+ NSLog(@"[RBHot2LoginFix] NSUserDefaults setBool:forKey: key=%@ value=%d", key, value);
+ }
+ %orig;
+ }
+
+%end
+// Describes a Keychain query/attributes dictionary for logging - pulls out
+ // the fields most likely to matter (service/account/generic/the actual
+ // stored value) without dumping the whole raw CFDictionary.
+ static NSString *wafDescribeKeychainDict(CFDictionaryRef dict) {
+ if (!dict) return @"(none)";
+ NSDictionary *d = (__bridge NSDictionary *)dict;
+ id service = d[(__bridge id)kSecAttrService];
+ id account = d[(__bridge id)kSecAttrAccount];
+ id generic = d[(__bridge id)kSecAttrGeneric];
+ id valueData = d[(__bridge id)kSecValueData];
+ NSString *valueDesc = @"(none)";
+ if ([valueData isKindOfClass:[NSData class]]) {
+ valueDesc = wafHexDescribe(valueData);
+ }
+ return [NSString stringWithFormat:@"service=%@ account=%@ generic=%@ value=%@", service, account, generic, valueDesc];
+ }
+ static OSStatus (*waf_original_SecItemAdd)(CFDictionaryRef attributes, CFTypeRef *result) = NULL;
+ static OSStatus (*waf_original_SecItemUpdate)(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) = NULL;
+
+static OSStatus waf_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+ NSLog(@"[RBHot2LoginFix] SecItemAdd: %@", wafDescribeKeychainDict(attributes));
+ if (waf_original_SecItemAdd) {
+ return waf_original_SecItemAdd(attributes, result);
+ }
+ return errSecSuccess;
+ }
+ static OSStatus waf_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+ NSLog(@"[RBHot2LoginFix] SecItemUpdate query: %@", wafDescribeKeychainDict(query));
+ NSLog(@"[RBHot2LoginFix] SecItemUpdate newValues: %@", wafDescribeKeychainDict(attributesToUpdate));
+ if (waf_original_SecItemUpdate) {
+ return waf_original_SecItemUpdate(query, attributesToUpdate);
+ }
+ return errSecSuccess;
+ }
+
+static void wafInstallKeychainHooks(void) {
+ MSHookFunction((void *)SecItemAdd, (void *)waf_SecItemAdd, (void **)&waf_original_SecItemAdd);
+ MSHookFunction((void *)SecItemUpdate, (void *)waf_SecItemUpdate, (void **)&waf_original_SecItemUpdate);
+ NSLog(@"[RBHot2LoginFix] Keychain write hooks installed (SecItemAdd/SecItemUpdate)");
+ }
