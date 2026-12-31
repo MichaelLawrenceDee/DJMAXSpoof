@@ -22,6 +22,7 @@
 @interface iPhoneLibMoviePlayer : NSObject
 - (void)play;
 - (void)stop;
+- (void)playbackDidFinishNotification:(NSNotification *)notification;
 @end
 
 static char kWafSkipGestureKey;
@@ -213,6 +214,19 @@ static OSStatus my_AudioSessionGetProperty(WAF_AudioSessionPropertyID inID, UInt
   return 0;
 }
 
+static MPMoviePlayerController *waf_GetMoviePlayer(id selfObj) {
+  Ivar ivar = class_getInstanceVariable([selfObj class], "m_pMoviePlayer");
+  return ivar ? (MPMoviePlayerController *)object_getIvar(selfObj, ivar) : nil;
+}
+
+static void waf_RemoveSkipGesture(id selfObj) {
+  UIGestureRecognizer *skipTap = objc_getAssociatedObject(selfObj, &kWafSkipGestureKey);
+  if (skipTap) {
+    [skipTap.view removeGestureRecognizer:skipTap];
+    objc_setAssociatedObject(selfObj, &kWafSkipGestureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+}
+
 %hook iPhoneLibMoviePlayer
 
 - (void)play {
@@ -221,8 +235,7 @@ static OSStatus my_AudioSessionGetProperty(WAF_AudioSessionPropertyID inID, UInt
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-Ivar ivar = class_getInstanceVariable([self class], "m_pMoviePlayer");
-MPMoviePlayerController *player = ivar ? (MPMoviePlayerController *)object_getIvar(self, ivar) : nil;
+MPMoviePlayerController *player = waf_GetMoviePlayer(self);
 
 if (player && player.view) {
 UIWindow *keyWindow = [UIApplication sharedApplication].keyWindow;
@@ -250,20 +263,51 @@ NSLog(@"[WirewayFix] WARNING: Could not find m_pMoviePlayer ivar or its view");
 #pragma clang diagnostic pop
 }
 
-- (void)stop {
- NSLog(@"[WirewayFix] iPhoneLibMoviePlayer stop called");
- UIGestureRecognizer *skipTap = objc_getAssociatedObject(self, &kWafSkipGestureKey);
- if (skipTap) {
- [skipTap.view removeGestureRecognizer:skipTap];
- objc_setAssociatedObject(self, &kWafSkipGestureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+- (void)playbackDidFinishNotification:(NSNotification *)notification {
+  NSLog(@"[WirewayFix] playbackDidFinishNotification fired - cleaning up movie view");
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  MPMoviePlayerController *player = waf_GetMoviePlayer(self);
+  if (player && player.view.superview) {
+    // This is the one notification that fires for every "movie is done"
+    // path (natural finish AND our manually-posted skip below), so it's
+    // the single reliable place to remove the view we manually added in
+    // -play. Without this, the view stays on top of whatever screen
+    // (e.g. the main menu) comes next, which looks like a black screen
+    // even though everything underneath is rendering and playing audio.
+    [player.view removeFromSuperview];
+    NSLog(@"[WirewayFix] Removed movie player view from window");
  }
- %orig;
- }
+#pragma clang diagnostic pop
+
+  waf_RemoveSkipGesture(self);
+
+  // Let the game's own handling run - this is what actually advances its
+  // internal state machine (e.g. TaskOpeningDemo -> main menu).
+  %orig;
+}
 
 %new
  - (void)waf_skipMovie:(UITapGestureRecognizer *)gesture {
  NSLog(@"[WirewayFix] User double-tapped to skip the movie");
- [self stop];
+ 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  MPMoviePlayerController *player = waf_GetMoviePlayer(self);
+  if (player) {
+    [player stop];
+    // MPMoviePlayerController does not reliably post
+    // MPMoviePlayerPlaybackDidFinishNotification just because -stop was
+    // called manually, but the game's state machine is specifically
+    // waiting for that notification (not just for playback to stop) to
+    // move on - so we post it ourselves to simulate a natural finish.
+    NSDictionary *userInfo = @{ MPMoviePlayerPlaybackDidFinishReasonUserInfoKey : @(MPMovieFinishReasonUserExited) };
+    [[NSNotificationCenter defaultCenter] postNotificationName:MPMoviePlayerPlaybackDidFinishNotification
+      object:player
+      userInfo:userInfo];
+  }
+#pragma clang diagnostic pop
  }
 
 %end
