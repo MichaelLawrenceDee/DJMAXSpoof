@@ -21,8 +21,6 @@ typedef void (*WAF_AudioSessionInterruptionListener)(void *inClientData, UInt32 
 #define WAF_kAudioSessionProperty_CurrentHardwareInputNumberChannels 'chic'
 #define WAF_kAudioSessionProperty_CurrentHardwareOutputNumberChannels 'choc'
 
-typedef UInt32
-
 static pthread_once_t audio_init_once = PTHREAD_ONCE_INIT;
 static ALCdevice *global_device = NULL;
 static ALCcontext *global_context = NULL;
