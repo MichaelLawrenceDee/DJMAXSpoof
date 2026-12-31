@@ -165,6 +165,100 @@ dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), 
  + (id)playedV2APIWithMusicID:(NSUInteger)musicID dif:(NSUInteger)dif note:(NSUInteger)note jr:(NSUInteger)jr score:(NSUInteger)score;
  @end
 
+// v3 additions, based on the device log we captured:
+ //
+ // LOGIN: the login system turned out to be entirely the third-party
+ // "Applilink" ad/reward SDK (RecommendCore/RecommendWebAPI/RewardCore/
+ // RewardWebAPI/ApplilinkCore/ApplilinkWebAPI/ApplilinkDebug), not a core
+ // gameplay account system. +[ApplilinkConsts isNeedRecommendLogin] and
+ // +[ApplilinkConsts isNeedRewardLogin] are simple zero-argument BOOL getters
+ // with confirmed type encoding (c8@0:4) - the game checks these before ever
+ // showing a login prompt, so forcing them to NO should skip the whole
+ // subsystem with very low risk.
+ //
+ // CATALOG: we captured +[FBEncryptorAES decryptData:key:iv:] decrypting a
+ // ~3.69MB JSON payload shaped like
+ // {"timestamp":...,"ip":"...","data":{"<tuneID>":{...}, ...}} - almost
+ // certainly the full song catalog. The same encryption key gets reused for
+ // many calls within one "channel" (e.g. the catalog channel used
+ // "b38fh495h9fjhw34" repeatedly), so we dump any large decrypted payload to
+ // a file (keyed by the encryption key used) for inspection/editing, and
+ // check for a matching "override_<key>.json" file to feed back in instead
+ // of the real decrypted bytes - this is the actual "edit the mulist" path.
+
+@interface ApplilinkConsts : NSObject
+ + (BOOL)isNeedRecommendLogin;
+ + (BOOL)isNeedRewardLogin;
+ @end
+
+static NSString *wafSanitizeForFilename(NSString *s) {
+ if (!s) return @"unknown";
+ NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+ for (NSUInteger i = 0; i < s.length; i++) {
+ unichar c = [s characterAtIndex:i];
+ BOOL safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+ [out appendFormat:@"%c", safe ? (char)c : '_'];
+ }
+ return out;
+ }
+ static NSString *wafDumpDirectory(void) {
+ NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+ NSString *docs = paths.firstObject;
+ NSString *dumpDir = [docs stringByAppendingPathComponent:@"RBHot2LoginFixDumps"];
+ NSFileManager *fm = [NSFileManager defaultManager];
+ if (![fm fileExistsAtPath:dumpDir]) {
+ [fm createDirectoryAtPath:dumpDir withIntermediateDirectories:YES attributes:nil error:nil];
+ }
+ return dumpDir;
+ }
+
+// Writes large decrypted payloads to Documents/RBHot2LoginFixDumps so they
+ // can be pulled off the device (via Filza/SSH/3uTools file browser) and
+ // edited. Skips small payloads (status pings, IP/count caches) since those
+ // aren't the catalog data we care about.
+ static void wafDumpLargePayload(NSData *data, NSString *key) {
+ if (!data || data.length < 2000) return;
+ NSString *dumpDir = wafDumpDirectory();
+ NSString *filename = [NSString stringWithFormat:@"catalog_%@_%lu.json",
+ wafSanitizeForFilename(key), (unsigned long)data.length];
+ NSString *path = [dumpDir stringByAppendingPathComponent:filename];
+ NSError *error = nil;
+ BOOL ok = [data writeToFile:path options:NSDataWritingAtomic error:&error];
+ NSLog(@"[RBHot2LoginFix] Dumped %lu bytes to %@ (success=%d, error=%@)",
+ (unsigned long)data.length, path, ok, error);
+ }
+
+// If Documents/RBHot2LoginFixDumps/override_<key>.json exists, its contents
+ // are used instead of the real decrypted data for that key - this is how an
+ // edited catalog gets fed back into the game.
+ static NSData *wafCheckForOverride(NSString *key) {
+ NSString *dumpDir = wafDumpDirectory();
+ NSString *overridePath = [dumpDir stringByAppendingPathComponent:
+ [NSString stringWithFormat:@"override_%@.json", wafSanitizeForFilename(key)]];
+ NSFileManager *fm = [NSFileManager defaultManager];
+ if ([fm fileExistsAtPath:overridePath]) {
+ NSData *overrideData = [NSData dataWithContentsOfFile:overridePath];
+ if (overrideData) {
+ NSLog(@"[RBHot2LoginFix] Using OVERRIDE file for key=%@ (len=%lu)", key, (unsigned long)overrideData.length);
+ return overrideData;
+ }
+ }
+ return nil;
+ }
+
+%hook ApplilinkConsts
+
++ (BOOL)isNeedRecommendLogin {
+ NSLog(@"[RBHot2LoginFix] ApplilinkConsts +isNeedRecommendLogin - forcing NO");
+ return NO;
+ }
+
++ (BOOL)isNeedRewardLogin {
+ NSLog(@"[RBHot2LoginFix] ApplilinkConsts +isNeedRewardLogin - forcing NO");
+ return NO;
+ }
+
+%end
 // Describes NSData as a short hex preview so logs stay readable instead of
  // dumping raw unprintable bytes.
  static NSString *wafHexDescribe(id obj) {
@@ -191,6 +285,12 @@ dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), 
  NSData *result = %orig;
  NSLog(@"[RBHot2LoginFix] FBEncryptorAES +decryptData:key:iv: in=%@ key=%@ iv=%@ -> out=%@",
  wafHexDescribe(data), key, iv, wafHexDescribe(result));
+ wafDumpLargePayload(result, key);
+
+ NSData *override = wafCheckForOverride(key);
+ if (override) {
+ return override;
+ }
  return result;
  }
 + (NSString *)encryptBase64String:(NSString *)data keyString:(NSString *)key separateLines:(BOOL)separateLines {
