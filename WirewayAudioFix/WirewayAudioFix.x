@@ -4,8 +4,27 @@
 #import <QuartzCore/QuartzCore.h>
 #import <OpenAL/al.h>
 #import <OpenAL/alc.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <pthread.h>
 #import <dlfcn.h>
+#import <objc/runtime.h>
+
+// Wireway's intro/credits movies (movie/op.m4v, movie/credits.m4v) are played
+// through a private game class, iPhoneLibMoviePlayer, which wraps the ancient
+// MPMoviePlayerController API (this game was built against the iOS 3.0 SDK).
+// On iOS 10 that wrapper's view never gets added to the key window the way
+// modern iOS expects, so the video never paints a frame - the movie still
+// plays (audio and all) for its full duration, then the game proceeds
+// normally, but the screen stays solid black the whole time with no visible
+// controls. We only have the class/method names and the m_pMoviePlayer ivar
+// name (from inspecting the binary), not the game's real headers, so we
+// forward-declare just enough of the interface to hook it with Logos.
+@interface iPhoneLibMoviePlayer : NSObject
+- (void)play;
+- (void)stop;
+@end
+
+static char kWafSkipGestureKey;
 
 // The legacy AudioSession C API (AudioSessionSetActive/Initialize/GetProperty)
 // is marked unavailable/deprecated in modern iOS SDKs (incl. the 13.7 SDK used
@@ -193,6 +212,62 @@ static OSStatus my_AudioSessionGetProperty(WAF_AudioSessionPropertyID inID, UInt
   }
   return 0;
 }
+
+%hook iPhoneLibMoviePlayer
+
+- (void)play {
+ NSLog(@"[WirewayFix] iPhoneLibMoviePlayer play called (class: %@)", NSStringFromClass([self class]));
+ %orig;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+Ivar ivar = class_getInstanceVariable([self class], "m_pMoviePlayer");
+MPMoviePlayerController *player = ivar ? (MPMoviePlayerController *)object_getIvar(self, ivar) : nil;
+
+if (player && player.view) {
+UIWindow *keyWindow = [UIApplication sharedApplication].keyWindow;
+if (keyWindow && player.view.superview != keyWindow) {
+player.view.frame = keyWindow.bounds;
+[keyWindow addSubview:player.view];
+[keyWindow bringSubviewToFront:player.view];
+NSLog(@"[WirewayFix] Movie player view was missing from the window - added it manually");
+} else if (!keyWindow) {
+NSLog(@"[WirewayFix] WARNING: No key window available to attach movie view to");
+} else {
+NSLog(@"[WirewayFix] Movie player view already in hierarchy");
+}
+
+// Safety net: double-tap anywhere to skip the movie, in case the
+// video still doesn't render even after being added to the window.
+UITapGestureRecognizer *skipTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(waf_skipMovie:)];
+skipTap.numberOfTapsRequired = 2;
+[keyWindow addGestureRecognizer:skipTap];
+objc_setAssociatedObject(self, &kWafSkipGestureKey, skipTap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+NSLog(@"[WirewayFix] Double-tap-to-skip gesture armed for this movie");
+} else {
+NSLog(@"[WirewayFix] WARNING: Could not find m_pMoviePlayer ivar or its view");
+}
+#pragma clang diagnostic pop
+}
+
+- (void)stop {
+ NSLog(@"[WirewayFix] iPhoneLibMoviePlayer stop called");
+ UIGestureRecognizer *skipTap = objc_getAssociatedObject(self, &kWafSkipGestureKey);
+ if (skipTap) {
+ [skipTap.view removeGestureRecognizer:skipTap];
+ objc_setAssociatedObject(self, &kWafSkipGestureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ %orig;
+ }
+
+%new
+ - (void)waf_skipMovie:(UITapGestureRecognizer *)gesture {
+ NSLog(@"[WirewayFix] User double-tapped to skip the movie");
+ [self stop];
+ }
+
+%end
+
 %ctor {
   NSLog(@ "[WirewayFix] === WirewayAudioFix Tweak Loading ===");
   // Hook OpenAL functions
