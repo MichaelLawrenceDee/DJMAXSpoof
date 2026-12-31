@@ -562,15 +562,42 @@ struct WafBlockLiteral {
  
  // CONFIRMED signature from device log: v8@?0@"NSError"4, i.e.
  // void (^)(NSError *error) - nil error means success. The real
- // implementation tries to hit Konami's dead server and never calls this
- // block back, which is what's freezing "Please Touch to Start". We skip
- // %orig entirely and report success immediately instead.
- NSLog(@"[RBHot2LoginFix] Bypassing real network call - invoking block now with nil error (success)");
- void (^errorBlock)(NSError *) = block;
- if (errorBlock) {
- errorBlock(nil);
- }
+ //
+ // v4 skipped %orig entirely and called the block ourselves immediately.
+ // That unblocked "Please Touch to Start" screen but the app then got
+ // stuck even earlier than before (the 3.69MB catalog fetch that used to
+ // succeed never even started), suggesting %orig does some local-only
+ // setup (independent of the network part) that we skipped by bypassing
+ // it completely.
+ //
+ // v5: let %orig run normally (so any local setup still happens), and
+ // separately guarantee the callback fires soon after via a short delay,
+ // in case the real network attempt is what's hanging. If %orig's real
+ // flow also calls the block legitimately before our delayed call fires,
+ // we guard against double-invocation with a one-shot flag.
+ __block BOOL alreadyCalled = NO;
  
+ void (^errorBlock)(NSError *) = block;
+ void (^guardedBlock)(NSError *) = ^(NSError *error) {
+ if (alreadyCalled) {
+ NSLog(@"[RBHot2LoginFix] appAuthSessionRegenerate callback already fired once - ignoring extra call");
+ return;
+ }
+ alreadyCalled = YES;
+ NSLog(@"[RBHot2LoginFix] appAuthSessionRegenerate callback firing (error=%@)", error);
+ if (errorBlock) {
+ errorBlock(error);
+ }
+ };
+
+ %orig(guardedBlock);
+
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+ if (!alreadyCalled) {
+ NSLog(@"[RBHot2LoginFix] appAuthSessionRegenerate did not call back within 1.5s - forcing success now");
+ guardedBlock(nil);
+ }
+ });
  }
  
  %end
