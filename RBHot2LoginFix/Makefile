@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = RBHot2LoginFix
 
 RBHot2LoginFix_FILES = RBHot2LoginFix.x
-RBHot2LoginFix_FRAMEWORKS = Foundation
+RBHot2LoginFix_FRAMEWORKS = Foundation UIKit
 RBHot2LoginFix_CFLAGS = -fobjc-arc
 
 include $(THEOS_MAKE_PATH)/tweak.mk
